@@ -6,6 +6,8 @@ package validation
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -29,22 +31,48 @@ var supportedSecretKinds = []string{
 	string(SecretKindDns),
 }
 
+var knownKeys = []string{
+	aws.AccessKeyID, aws.SecretAccessKey,
+	aws.DNSAccessKeyID, aws.DNSSecretAccessKey,
+}
+
+var knownDnsKeys = []string{
+	aws.Region, aws.DNSRegion,
+}
+
 // ValidateCloudProviderSecret checks whether the given secret contains valid AWS credentials
 func ValidateCloudProviderSecret(secret *corev1.Secret, fldPath *field.Path, kind SecretKind) field.ErrorList {
 	allErrs := field.ErrorList{}
 	dataPath := fldPath.Child("data")
 	secretRef := fmt.Sprintf("%s/%s", secret.Namespace, secret.Name)
 
-	var accessKeyIDKey, secretAccessKeyKey, regionKey string
-	var accessKeyID, secretAccessKey, region []byte
-	var accessKeyIDExists, secretAccessKeyExists, regionExists bool
+	if !slices.Contains(supportedSecretKinds, string(kind)) {
+		return field.ErrorList{
+			field.NotSupported(fldPath, kind, supportedSecretKinds),
+		}
+	}
 
-	// Check for duplicate keys (both standard and DNS-specific for the same field)
+	// Cloudprovider secrets currently come in two flavours: infrastructure and dns. They differ in
+	// the keys used, e.g. "ACCESS_KEY_ID" vs "accessKeyID".
+
+	// First, validate structure (i.e. no unexpected keys are present)
+	allowedKeys := sets.New(slices.Concat(knownKeys,knownDnsKeys)...)
+	secretKeys := sets.New(slices.Collect(maps.Keys(secret.Data))...)
+
+	unexpectedKeys := secretKeys.Difference(allowedKeys)
+
+	for key := range unexpectedKeys {
+		allErrs = append(allErrs, field.Forbidden(dataPath.Key(key),
+			fmt.Sprintf("unexpected field %q in secret %s", key, secretRef)))
+	}
+
+	// TODO: Could be replaced with sets.Has() with the set we created above
 	_, hasStandardAccessKey := secret.Data[aws.AccessKeyID]
 	_, hasDNSAccessKey := secret.Data[aws.DNSAccessKeyID]
 	_, hasStandardSecretKey := secret.Data[aws.SecretAccessKey]
 	_, hasDNSSecretKey := secret.Data[aws.DNSSecretAccessKey]
 
+	// Mixing the different key variants is not allowed
 	if hasStandardAccessKey && hasDNSAccessKey {
 		allErrs = append(allErrs, field.Invalid(dataPath, "(multiple keys)",
 			fmt.Sprintf("cannot have both %q and %q in secret %s", aws.AccessKeyID, aws.DNSAccessKeyID, secretRef)))
@@ -55,32 +83,21 @@ func ValidateCloudProviderSecret(secret *corev1.Secret, fldPath *field.Path, kin
 			fmt.Sprintf("cannot have both %q and %q in secret %s", aws.SecretAccessKey, aws.DNSSecretAccessKey, secretRef)))
 	}
 
-	// Check for DNS-specific keys first, then fall back to standard keys
-	accessKeyID, accessKeyIDExists = secret.Data[aws.DNSAccessKeyID]
-	if accessKeyIDExists {
-		accessKeyIDKey = aws.DNSAccessKeyID
-	} else {
-		accessKeyID, accessKeyIDExists = secret.Data[aws.AccessKeyID]
-		accessKeyIDKey = aws.AccessKeyID
+	// Since we do a complete validation of the given secret, check validity of each variation if
+	// one of its keys is present.
+	if hasStandardAccessKey || hasStandardSecretKey {
+		allErrs = append(allErrs, validateRequiredKey(secret, fldPath, aws.AccessKeyID, validateAccessKeyID)...)
+		allErrs = append(allErrs, validateRequiredKey(secret, fldPath, aws.SecretAccessKey, validateSecretAccessKey)...)
 	}
 
-	secretAccessKey, secretAccessKeyExists = secret.Data[aws.DNSSecretAccessKey]
-	if secretAccessKeyExists {
-		secretAccessKeyKey = aws.DNSSecretAccessKey
-	} else {
-		secretAccessKey, secretAccessKeyExists = secret.Data[aws.SecretAccessKey]
-		secretAccessKeyKey = aws.SecretAccessKey
+	if hasDNSAccessKey || hasDNSSecretKey {
+		allErrs = append(allErrs, validateRequiredKey(secret, fldPath, aws.DNSAccessKeyID, validateAccessKeyID)...)
+		allErrs = append(allErrs, validateRequiredKey(secret, fldPath, aws.DNSSecretAccessKey, validateSecretAccessKey)...)
 	}
 
-	switch kind {
-	case SecretKindInfrastructure:
-		// Allow both standard and DNS-specific keys
-		allErrs = append(allErrs, validateNoUnexpectedKeys(secret.Data, dataPath, secretRef,
-			aws.AccessKeyID, aws.SecretAccessKey,
-			aws.DNSAccessKeyID, aws.DNSSecretAccessKey)...)
-
-	case SecretKindDns:
-		// Check for duplicate region keys
+	if kind == SecretKindDns {
+		// For these kinds of secret, there is a third field that contains the region information.
+		// Handle this exactly as the other fields
 		_, hasStandardRegion := secret.Data[aws.Region]
 		_, hasDNSRegion := secret.Data[aws.DNSRegion]
 
@@ -88,66 +105,31 @@ func ValidateCloudProviderSecret(secret *corev1.Secret, fldPath *field.Path, kin
 			allErrs = append(allErrs, field.Invalid(dataPath, "(multiple keys)",
 				fmt.Sprintf("cannot have both %q and %q in secret %s", aws.Region, aws.DNSRegion, secretRef)))
 		}
-
-		// Allow both standard and DNS-specific keys
-		allErrs = append(allErrs, validateNoUnexpectedKeys(secret.Data, dataPath, secretRef,
-			aws.AccessKeyID, aws.SecretAccessKey, aws.Region,
-			aws.DNSAccessKeyID, aws.DNSSecretAccessKey, aws.DNSRegion)...)
-
-		region, regionExists = secret.Data[aws.DNSRegion]
-		if regionExists {
-			regionKey = aws.DNSRegion
-		} else {
-			region, regionExists = secret.Data[aws.Region]
-			regionKey = aws.Region
+		if hasStandardRegion {
+			allErrs = append(allErrs, validateRequiredKey(secret, fldPath, aws.Region, validateRegion)...)
 		}
-
-		if regionExists && len(region) > 0 {
-			allErrs = append(allErrs, validateRegion(string(region), dataPath.Key(regionKey))...)
+		if hasDNSRegion {
+			allErrs = append(allErrs, validateRequiredKey(secret, fldPath, aws.DNSRegion, validateRegion)...)
 		}
-
-	default:
-		return field.ErrorList{
-			field.NotSupported(fldPath, kind, supportedSecretKinds),
-		}
-	}
-
-	// Validate accessKeyID
-	if !accessKeyIDExists {
-		allErrs = append(allErrs, field.Required(dataPath.Key(accessKeyIDKey),
-			fmt.Sprintf("missing required field %q in secret %s", accessKeyIDKey, secretRef)))
-	} else if len(accessKeyID) == 0 {
-		allErrs = append(allErrs, field.Required(dataPath.Key(accessKeyIDKey),
-			fmt.Sprintf("field %q cannot be empty in secret %s", accessKeyIDKey, secretRef)))
-	} else {
-		allErrs = append(allErrs, validateAccessKeyID(string(accessKeyID), dataPath.Key(accessKeyIDKey))...)
-	}
-
-	// Validate secretAccessKey
-	if !secretAccessKeyExists {
-		allErrs = append(allErrs, field.Required(dataPath.Key(secretAccessKeyKey),
-			fmt.Sprintf("missing required field %q in secret %s", secretAccessKeyKey, secretRef)))
-	} else if len(secretAccessKey) == 0 {
-		allErrs = append(allErrs, field.Required(dataPath.Key(secretAccessKeyKey),
-			fmt.Sprintf("field %q cannot be empty in secret %s", secretAccessKeyKey, secretRef)))
-	} else {
-		allErrs = append(allErrs, validateSecretAccessKey(string(secretAccessKey), dataPath.Key(secretAccessKeyKey))...)
 	}
 
 	return allErrs
 }
 
-// validateNoUnexpectedKeys checks that the secret data contains only the expected keys
-func validateNoUnexpectedKeys(data map[string][]byte, dataPath *field.Path, secretRef string, expectedKeys ...string) field.ErrorList {
+// validateRequiredKey makes sure that the given key is present in the secret's data and that it satisfies the given validation function.
+func validateRequiredKey(secret *corev1.Secret, fldPath *field.Path, key string, validationFunc validateFunc[string]) field.ErrorList {
 	allErrs := field.ErrorList{}
+	fld := fldPath.Key(key)
+	secretRef := fmt.Sprintf("%s/%s", secret.Namespace, secret.Name)
 
-	expected := sets.NewString(expectedKeys...)
+	val, hasKey := secret.Data[key]
 
-	for key := range data {
-		if !expected.Has(key) {
-			allErrs = append(allErrs, field.Forbidden(dataPath.Key(key),
-				fmt.Sprintf("unexpected field %q in secret %s", key, secretRef)))
-		}
+	if !hasKey {
+		allErrs = append(allErrs, field.Required(fld, fmt.Sprintf("missing required field %q in secret %s", key, secretRef)))
+	} else if len(val) == 0 {
+		allErrs = append(allErrs, field.Required(fld, fmt.Sprintf("field %q cannot be empty in secret %s", key, secretRef)))
+	} else {
+		allErrs = append(allErrs, validationFunc(string(val), fld)...)
 	}
 
 	return allErrs
